@@ -969,3 +969,184 @@ int? decodeOuraAlertComplete(OuraRingNotification n) {
   if (n.id != kOuraNotifyDeviceAlertComplete || n.extra.isEmpty) return null;
   return n.extra[0];
 }
+
+// ── extended history download ──────────────────────────────────────────────
+// The newer history fetch, used when the ring lists [kOuraCapLongEvents] at
+// version 1 or more. Request `2f 0c 41 <bufferId> <start ms: u64 LE>
+// <max events: u16 LE>`. The ring answers with data chunks `2f <len> 43
+// <bytes>` and ends with a summary `2f <len> 42 …` ([parseOuraExtSummary]).
+// `2f <len> 00` means the ring does not support it.
+//
+// The chunks form ONE byte stream of envelopes, `[u16 LE length][payload]`,
+// and an envelope may span chunks ([OuraExtEnvelopeReader]). A zero-length
+// envelope is a header alone. Each envelope payload is a run of records
+// ([decodeOuraExtEnvelope]):
+//
+//   control u8 | tag u8 | ext_len u8 | time varint | body
+//
+// `ext_len` counts the varint and the body. The first record's time is
+// absolute milliseconds on the ring's clock, every later one a delta from the
+// record before. The body is the same bytes a legacy fetch returns, and
+// `ms ~/ 100` is the legacy decisecond stamp.
+//
+// Confirmed on a Ring 5 by open_oura (`docs/sync-orchestration.md`: the same
+// ten events as a legacy fetch from the same cursor; real chunk in
+// `crates/oura-protocol/src/events.rs`). What `control` means is not known;
+// it is not a CRC-8 of the record under any polynomial (checked against that
+// chunk), so it is kept, not checked.
+
+/// The normal history buffer. Buffer 1 is the raw-data sampler, which this
+/// file does not use.
+const int kOuraExtBufferHistory = 0;
+
+/// Ask for up to [maxEvents] (1..65535) history events at or after [startMs]
+/// on the ring's millisecond clock, from buffer [bufferId].
+List<int> ouraCmdExtGetEvents(int startMs,
+    {int maxEvents = 65535, int bufferId = kOuraExtBufferHistory}) {
+  final b = Uint8List(11);
+  final d = b.buffer.asByteData();
+  b[0] = bufferId & 0xff;
+  // Two 32-bit halves for the same dart2js reason as [ouraCmdSyncTime].
+  d.setUint32(1, startMs & 0xffffffff, Endian.little);
+  d.setUint32(5, (startMs ~/ 0x100000000) & 0xffffffff, Endian.little);
+  d.setUint16(9, maxEvents.clamp(1, 65535), Endian.little);
+  return <int>[0x2f, 0x0c, 0x41, ...b];
+}
+
+/// True when [f] is the ring answering an extended fetch as unsupported:
+/// `2f <len> 00`.
+bool ouraIsExtGetEventsUnsupported(OuraFrame f) =>
+    f.tag == 0x2f && f.payload.isNotEmpty && f.payload[0] == 0x00;
+
+/// The data of an extended fetch chunk (`2f <len> 43 <data>`), or null when
+/// [f] is not one.
+Uint8List? ouraExtChunkData(OuraFrame f) {
+  if (f.tag != 0x2f || f.payload.isEmpty || f.payload[0] != 0x43) return null;
+  return Uint8List.sublistView(f.payload, 1);
+}
+
+/// The summary that ends an extended fetch.
+class OuraExtSummary {
+  /// Events the ring sent in this batch.
+  final int events;
+
+  /// The ring's sleep-analysis progress, as in [OuraBatchSummary].
+  final int sleepAnalysisProgress;
+
+  /// Bytes of history the ring still holds; zero when nothing is left.
+  final int bytesLeft;
+
+  /// The buffer this batch came from. Should match the request.
+  final int bufferId;
+
+  /// The ring's result code. Only 0 has been seen; other values are not
+  /// pinned.
+  final int result;
+
+  const OuraExtSummary(this.events, this.sleepAnalysisProgress,
+      this.bytesLeft, this.bufferId, this.result);
+}
+
+/// The summary in [f]: `2f <len> 42 <events u16> <progress u8>
+/// <bytesLeft u32> <bufferId u8> <result u8>`, at least 10 payload bytes.
+/// Null when [f] is something else or too short.
+OuraExtSummary? parseOuraExtSummary(OuraFrame f) {
+  final p = f.payload;
+  if (f.tag != 0x2f || p.length < 10 || p[0] != 0x42) return null;
+  final d = p.buffer.asByteData(p.offsetInBytes);
+  return OuraExtSummary(d.getUint16(1, Endian.little), p[3],
+      d.getUint32(4, Endian.little), p[8], p[9]);
+}
+
+/// Turns the data of consecutive extended chunks back into envelopes.
+///
+/// One reader per fetch. Feed every chunk's data in order with [add]; each
+/// call returns the envelope payloads it completed. [midEnvelope] is true
+/// while a header or payload is only partly read: a fetch that ends then has
+/// lost bytes.
+class OuraExtEnvelopeReader {
+  final List<int> _header = [];
+  int _expected = -1;
+  final List<int> _payload = [];
+
+  bool get midEnvelope => _header.isNotEmpty || _expected >= 0;
+
+  List<Uint8List> add(List<int> data) {
+    final out = <Uint8List>[];
+    var i = 0;
+    while (i < data.length) {
+      if (_expected < 0) {
+        _header.add(data[i++]);
+        if (_header.length < 2) continue;
+        _expected = _header[0] | (_header[1] << 8);
+        _header.clear();
+        _payload.clear();
+        if (_expected == 0) {
+          _expected = -1;
+        }
+        continue;
+      }
+      final take = (_expected - _payload.length).clamp(0, data.length - i);
+      _payload.addAll(data.sublist(i, i + take));
+      i += take;
+      if (_payload.length == _expected) {
+        out.add(Uint8List.fromList(_payload));
+        _payload.clear();
+        _expected = -1;
+      }
+    }
+    return out;
+  }
+}
+
+/// One record of an extended envelope.
+class OuraExtRecord {
+  /// Not known what this byte means. Kept so nothing is lost.
+  final int control;
+  final int tag;
+
+  /// Milliseconds on the ring's clock, absolute.
+  final int timeMs;
+  final Uint8List body;
+  const OuraExtRecord(this.control, this.tag, this.timeMs, this.body);
+
+  /// The same record as a legacy fetch delivers it: decisecond stamp
+  /// `timeMs ~/ 100`, same body.
+  OuraEvent toEvent() => OuraEvent(tag, timeMs ~/ 100, body);
+}
+
+/// The records of one envelope payload, or null when the payload does not
+/// divide exactly into records: a tag below [kOuraFirstEventTag], a record
+/// running past the end, a time that is not a whole varint of at most seven
+/// bytes (so it stays exact as a JavaScript number), or bytes left over.
+List<OuraExtRecord>? decodeOuraExtEnvelope(List<int> p) {
+  final out = <OuraExtRecord>[];
+  var i = 0;
+  int? lastMs;
+  while (i < p.length) {
+    if (i + 3 > p.length) return null;
+    final control = p[i];
+    final tag = p[i + 1];
+    final end = i + 3 + p[i + 2];
+    if (tag < kOuraFirstEventTag || end > p.length) return null;
+    var v = 0;
+    var mul = 1;
+    var j = i + 3;
+    var done = false;
+    while (j < end && j - (i + 3) < 7) {
+      final b = p[j++];
+      v += (b & 0x7f) * mul;
+      mul *= 128;
+      if (b & 0x80 == 0) {
+        done = true;
+        break;
+      }
+    }
+    if (!done) return null;
+    final ms = lastMs == null ? v : lastMs + v;
+    lastMs = ms;
+    out.add(OuraExtRecord(control, tag, ms, Uint8List.fromList(p.sublist(j, end))));
+    i = end;
+  }
+  return out;
+}

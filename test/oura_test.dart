@@ -31,6 +31,9 @@ import 'dart:typed_data';
 import 'package:test/test.dart';
 import 'package:openstrap_protocol/openstrap_protocol.dart';
 
+String _hexOf(List<int> b) =>
+    b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+
 List<int> _hex(String s) => [
       for (var i = 0; i + 1 < s.length; i += 2)
         int.parse(s.substring(i, i + 2), radix: 16),
@@ -751,6 +754,110 @@ void main() {
     test('a decoder refuses another id', () {
       expect(decodeOuraGesture(n('1f0420030200')!), isNull);
       expect(decodeOuraPowerState(n('1f0104')!), isNull);
+    });
+  });
+
+
+  group('extended history download', () {
+    /// One real Ring 5 chunk: a 160-byte envelope holding ten records
+    /// (open_oura crates/oura-protocol/src/events.rs). The expected values
+    /// below were worked out independently from the layout, not copied.
+    final ring5Chunk = _hex('2fa343a000'
+        'e57e13b4afb6c604ca0000d32c00a243b63b27ce5400'
+        '217f0f01cc16b71956f3385f8533c75a5425'
+        '5d4708bdbe013daf114d15'
+        'f47e10e72eac9555133d255451a806516b3f00'
+        '117f0f01a82ead954f9b3f59874fc8656449'
+        '114608fd0bcf0bb80bdd0c'
+        'd74709e1af013ab8054f1002'
+        '9d7e10c22d8c1e30db572ac21bcb055f963c6c'
+        'bf7f0f014755b44b5102544b4150cd5a6b24'
+        '50470983bd013cd0ec600b01');
+
+    test('the request: buffer, u64 start in ms, u16 cap', () {
+      expect(ouraCmdExtGetEvents(1221433269, maxEvents: 2048),
+          _hex('2f0c4100b597cd4800000000' '0008'));
+      expect(ouraCmdExtGetEvents(0x123456789a, maxEvents: 70000, bufferId: 1),
+          _hex('2f0c41019a78563412000000' 'ffff'));
+    });
+
+    test('a real Ring 5 chunk decodes to ten records, deltas after the first',
+        () {
+      final f = parseOuraFrame(ring5Chunk)!;
+      final reader = OuraExtEnvelopeReader();
+      final envs = reader.add(ouraExtChunkData(f)!);
+      expect(envs, hasLength(1));
+      expect(reader.midEnvelope, isFalse);
+      final recs = decodeOuraExtEnvelope(envs.single)!;
+      expect([for (final r in recs) (r.tag, r.timeMs, _hexOf(r.body))], [
+        (0x7e, 1221433268, 'ca0000d32c00a243b63b27ce5400'),
+        (0x7f, 1221433269, 'cc16b71956f3385f8533c75a5425'),
+        (0x47, 1221457650, '3daf114d15'),
+        (0x7e, 1221463641, 'ac9555133d255451a806516b3f00'),
+        (0x7f, 1221463642, 'a82ead954f9b3f59874fc8656449'),
+        (0x46, 1221465175, 'cf0bb80bdd0c'),
+        (0x47, 1221487672, '3ab8054f1002'),
+        (0x7e, 1221493498, '8c1e30db572ac21bcb055f963c6c'),
+        (0x7f, 1221493499, '4755b44b5102544b4150cd5a6b24'),
+        (0x47, 1221517694, '3cd0ec600b01'),
+      ]);
+      expect(recs.first.control, 0xe5);
+    });
+
+    test('a record converts to the legacy event: ms ~/ 100, same body', () {
+      final f = parseOuraFrame(ring5Chunk)!;
+      final recs = decodeOuraExtEnvelope(
+          OuraExtEnvelopeReader().add(ouraExtChunkData(f)!).single)!;
+      final e = recs[5].toEvent();
+      expect(e.tag, kOuraEvtTemp);
+      expect(e.tsDs, 12214651);
+      expect(decodeTemperatures(e), [30.23, 30.0, 32.93]);
+      // Two records one millisecond apart share a decisecond. Kept as is:
+      // nothing is invented to tell them apart.
+      expect(recs[0].toEvent().tsDs, recs[1].toEvent().tsDs);
+    });
+
+    test('an envelope split across chunks, and zero-length envelopes', () {
+      final reader = OuraExtEnvelopeReader();
+      // header 06 00, then control aa, tag 43, ext_len 03, time 100 ms, bb cc.
+      expect(reader.add(_hex('0000' '0600aa')), isEmpty);
+      expect(reader.midEnvelope, isTrue);
+      final env = reader.add(_hex('430364bbcc')).single;
+      expect(reader.midEnvelope, isFalse);
+      final r = decodeOuraExtEnvelope(env)!.single;
+      expect((r.control, r.tag, r.timeMs, _hexOf(r.body)), (0xaa, 0x43, 100, 'bbcc'));
+      expect(reader.add(_hex('06')), isEmpty);
+      expect(reader.midEnvelope, isTrue, reason: 'half a header');
+    });
+
+    test('an envelope that does not divide into records is null', () {
+      expect(decodeOuraExtEnvelope(_hex('aa430364bbcc00')), isNull,
+          reason: 'a byte left over');
+      expect(decodeOuraExtEnvelope(_hex('aa430564bbcc')), isNull,
+          reason: 'runs past the end');
+      expect(decodeOuraExtEnvelope(_hex('aa110364bbcc')), isNull,
+          reason: 'not an event tag');
+      expect(decodeOuraExtEnvelope(_hex('aa4302ffff')), isNull,
+          reason: 'the time varint never ends');
+      expect(decodeOuraExtEnvelope(_hex('aa4308ffffffffffffff01')), isNull,
+          reason: 'a time longer than seven varint bytes');
+      expect(decodeOuraExtEnvelope(const []), isEmpty);
+    });
+
+    test('the summary, the unsupported answer and the chunk tag', () {
+      final s = parseOuraExtSummary(
+          parseOuraFrame(_hex('2f0a420800039e0e00000000'))!)!;
+      expect((s.events, s.sleepAnalysisProgress, s.bytesLeft, s.bufferId,
+          s.result), (8, 3, 3742, 0, 0));
+      expect(parseOuraExtSummary(parseOuraFrame(_hex('2f094208000300000000'
+          '00'))!), isNull, reason: 'one byte short');
+      expect(ouraIsExtGetEventsUnsupported(parseOuraFrame(_hex('2f0100'))!),
+          isTrue);
+      expect(ouraIsExtGetEventsUnsupported(parseOuraFrame(_hex('2f022e00'))!),
+          isFalse);
+      expect(ouraExtChunkData(parseOuraFrame(_hex('2f022e00'))!), isNull);
+      expect(parseOuraNotification(ring5Chunk)!.single.tag, 0x2f,
+          reason: 'a chunk is one ordinary frame');
     });
   });
 }
