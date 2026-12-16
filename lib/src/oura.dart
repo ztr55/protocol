@@ -118,6 +118,58 @@ List<OuraFrame> parseOuraFrames(List<int> v) {
   return out;
 }
 
+/// Every frame in one notification, but ONLY when the bytes divide exactly into
+/// whole frames. Null otherwise, so a caller can tell "these are all the frames"
+/// from "something here is not understood".
+///
+/// The strict sibling of [parseOuraFrames], which keeps the frames before a
+/// truncated tail and so cannot say whether anything was lost. A history drain
+/// needs to know: a cursor moved past a frame that was dropped is a skipped
+/// record, not a re-read one.
+///
+/// Packed notifications are reported on a Ring 5 for legacy history fetches
+/// (open_oura `docs/ring-5-observations.md`), and NOOP measured the vendor app's
+/// session at ~10 frames per notification on a Gen 3 (NOOP
+/// `docs/OURA_PROTOCOL.md` §2.3). A single frame is the one-element case.
+///
+/// Null when the value is empty, a frame runs past the end, a standard event
+/// declares more than 18 payload bytes (mis-framed), or bytes are left over
+/// after the last whole frame. One exception: a tail of zero bytes is read as
+/// padding, because no frame starts with tag 0x00, so it cannot be a record
+/// that was cut off.
+List<OuraFrame>? parseOuraNotification(List<int> v) {
+  final out = <OuraFrame>[];
+  var off = 0;
+  while (off < v.length) {
+    final tag = v[off];
+    if (tag == 0) {
+      for (var i = off; i < v.length; i++) {
+        if (v[i] != 0) return null;
+      }
+      break;
+    }
+    if (off + 2 > v.length) return null;
+    final int end;
+    if (tag == kOuraEvtExtended) {
+      if (off + 4 > v.length) return null;
+      end = off + 4 + v[off + 3];
+    } else {
+      final l = v[off + 1];
+      if (tag >= kOuraFirstEventTag && tag <= kOuraLastEventTag && l > 18) {
+        return null;
+      }
+      end = off + 2 + l;
+    }
+    if (end > v.length) return null;
+    out.add(OuraFrame(
+        tag,
+        Uint8List.fromList(
+            v.sublist(off + (tag == kOuraEvtExtended ? 1 : 2), end))));
+    off = end;
+  }
+  return out.isEmpty ? null : out;
+}
+
 /// Tags at or above this are history-event frames; below it they are responses
 /// to something the host wrote.
 const int kOuraFirstEventTag = 0x41;

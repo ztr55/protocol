@@ -100,6 +100,65 @@ void main() {
           isEmpty);
     });
 
+    group('parseOuraNotification: all frames, or null', () {
+      final bundle = <int>[
+        0x61, 0x05, 0xa3, 0x4d, 0x8f, 0x00, 0x24, //
+        0x69, 0x06, 1, 0, 0, 0, 0x6c, 0x0d, //
+        ..._hex('110808009e0e00000300'),
+      ];
+
+      test('a notification that tiles exactly yields every frame, in order',
+          () {
+        final fs = parseOuraNotification(bundle)!;
+        expect(fs.map((f) => f.tag), [0x61, 0x69, 0x11]);
+        expect(parseOuraEvent(fs[1])!.tsDs, 1);
+        expect(parseBatchSummary(fs[2])!.bytesLeft, 3742);
+      });
+
+      test('a single frame is the one-element case', () {
+        expect(parseOuraNotification(_hex('110808009e0e00000300'))!.single.tag,
+            0x11);
+      });
+
+      test('a truncated tail is null, not the frames before it', () {
+        expect(parseOuraNotification([...bundle, 0x46, 0x08, 1, 2]), isNull);
+        expect(parseOuraNotification([...bundle, 0x46]), isNull);
+      });
+
+      test('bytes that are not a frame are null', () {
+        expect(parseOuraNotification(_hex('110808009e0e00000300aabbcc')),
+            isNull);
+      });
+
+      test('a zero tail is padding: no frame starts with tag 0x00', () {
+        expect(
+            parseOuraNotification([...bundle, 0, 0, 0])!.map((f) => f.tag),
+            [0x61, 0x69, 0x11]);
+        expect(parseOuraNotification([...bundle, 0, 1]), isNull);
+      });
+
+      test('a mis-framed standard event makes the whole notification null', () {
+        expect(
+            parseOuraNotification(<int>[
+              0x61, 0x05, 0xa3, 0x4d, 0x8f, 0x00, 0x24, //
+              0x46, 19, ...List.filled(19, 0),
+            ]),
+            isNull);
+      });
+
+      test('an empty or all-zero notification is null', () {
+        expect(parseOuraNotification(const []), isNull);
+        expect(parseOuraNotification(const [0, 0]), isNull);
+      });
+
+      test('an extended event is framed by its own length byte', () {
+        final ext = <int>[0xfd, 0x00, 0x46, 0x08, 1, 2, 3, 4, 5, 6, 7, 8];
+        final fs = parseOuraNotification([...ext, ...bundle])!;
+        expect(fs.map((f) => f.tag), [0xfd, 0x61, 0x69, 0x11]);
+        expect(parseOuraNotification(ext.sublist(0, 6)), isNull);
+      });
+    });
+
     test('a batch summary carries the count and the bytes still on the ring',
         () {
       // 8 events in this batch, 3742 bytes of history left to fetch. Zero is
