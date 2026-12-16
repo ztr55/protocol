@@ -799,3 +799,173 @@ bool ouraIsAuthRequired(OuraFrame f) =>
 /// [reqTag] as unsupported: exactly `[0x30, 0x01, reqTag]`.
 bool ouraIsUnsupported(OuraFrame f, int reqTag) =>
     f.tag == 0x30 && f.payload.length == 1 && f.payload[0] == reqTag;
+
+// ── capabilities ───────────────────────────────────────────────────────────
+// What the firmware supports, as (capability id, version) pairs. Read-only:
+// a version is not an on/off state (that is a feature's mode). Readable
+// before app authentication. Layout confirmed by real Ring 3 replies in
+// open_oura `docs/horizon-ring3-protocol-cheatsheet.md`; ids as in ringverse
+// `oura/BLE.md` and open_oura `docs/ring-features.md`.
+
+/// Bundling: the ring can pack several history events per notification.
+const int kOuraCapBundling = 0x05;
+
+/// Long events: the ring serves the extended history download
+/// ([ouraCmdExtGetEvents]) when this capability's version is 1 or more.
+const int kOuraCapLongEvents = 0x16;
+
+/// Ask for one page of capabilities. Pages count from 0.
+List<int> ouraCmdGetCapabilities(int page) =>
+    <int>[0x2f, 0x02, 0x01, page & 0xff];
+
+/// One page of a capability reply.
+class OuraCapabilityPage {
+  /// How many pages the ring has. Ask for the next page while this is
+  /// greater than the page just read plus one.
+  final int totalPages;
+
+  /// `(capability id, version)` in reply order. Ids this file has no name
+  /// for are kept: a newer ring lists more than anyone has named.
+  final List<(int id, int version)> pairs;
+
+  const OuraCapabilityPage(this.totalPages, this.pairs);
+}
+
+/// The capability page in [f]: `2f <len> 02 <totalPages> (id, version)*`.
+/// Null when [f] is something else, or the pairs do not come out even.
+OuraCapabilityPage? parseOuraCapabilityPage(OuraFrame f) {
+  final p = f.payload;
+  if (f.tag != 0x2f || p.length < 2 || p[0] != 0x02) return null;
+  if ((p.length - 2).isOdd) return null;
+  return OuraCapabilityPage(p[1], [
+    for (var i = 2; i + 1 < p.length; i += 2) (p[i], p[i + 1]),
+  ]);
+}
+
+// ── bundling ───────────────────────────────────────────────────────────────
+
+/// Switch history bundling on or off: `2f 02 03 <0|1>`.
+///
+/// NOT VERIFIED here which framing a bundled history fetch uses, or whether
+/// the setting survives a reconnect. A caller should read notifications with
+/// [parseOuraNotification], which refuses rather than guesses.
+List<int> ouraCmdSetBundling(bool on) => <int>[0x2f, 0x02, 0x03, on ? 1 : 0];
+
+/// The ring's answer to [ouraCmdSetBundling]: `2f 02 04 <state>`. True when
+/// bundling is now on, false when off, null when [f] is not this reply.
+bool? ouraBundlingResult(OuraFrame f) {
+  final p = f.payload;
+  if (f.tag != 0x2f || p.length < 2 || p[0] != 0x04) return null;
+  return p[1] == 1;
+}
+
+// ── unsolicited notifications ──────────────────────────────────────────────
+// Frames with tag 0x1f arrive whenever the ring has something to say, in the
+// middle of anything, once [ouraCmdSetNotifyFlags] has switched them on. The
+// ids are the same bits as those flags, except [kOuraNotifyDeviceAlertComplete],
+// which has no flag of its own.
+//
+// Layout by [len] (the frame's length byte):
+//   1         id only
+//   3 and 4   id, value a, value b, then (len 4) the high byte of the id
+//   5 .. 18   as 4, then [extra] = the remaining bytes
+// Two other lengths are not this frame. A short form `2f 02 4a <reason>`
+// carries [kOuraNotifyDeviceAlertComplete] alone.
+//
+// UNVERIFIED ON HARDWARE except for the shape of two published packets,
+// `1f 04 20 03 02 00` (ringverse `oura/BLE.md`, listed as unknown) and
+// `1f 04 20 08 00 00` (open_oura `docs/horizon-ring3-protocol-cheatsheet.md`),
+// which both read as a power-state change.
+
+const int kOuraNotifyLowBattery = 0x01;
+const int kOuraNotifyChargingCompleted = 0x02;
+const int kOuraNotifyUserActive = 0x04;
+const int kOuraNotifyBackgroundSync = 0x08;
+const int kOuraNotifySittingAlert = 0x10;
+const int kOuraNotifyPowerStateChanged = 0x20;
+const int kOuraNotifyGesture = 0x80;
+const int kOuraNotifySpecial = 0x100;
+
+/// An alert the ring was asked to play has ended. An id, not a flag bit.
+const int kOuraNotifyDeviceAlertComplete = 0x4a;
+
+/// One unsolicited notification. What [a], [b] and [extra] mean depends on
+/// [id]; the `decodeOura…` functions below read the known ones.
+class OuraRingNotification {
+  final int id;
+  final int a;
+  final int b;
+  final Uint8List extra;
+  const OuraRingNotification(this.id, this.a, this.b, this.extra);
+}
+
+/// The notification in [f], or null when [f] is not one.
+OuraRingNotification? parseOuraRingNotification(OuraFrame f) {
+  final p = f.payload;
+  if (f.tag == 0x2f) {
+    if (p.length == 2 && p[0] == kOuraNotifyDeviceAlertComplete) {
+      return OuraRingNotification(kOuraNotifyDeviceAlertComplete, 0, 0,
+          Uint8List.fromList([p[1]]));
+    }
+    return null;
+  }
+  if (f.tag != 0x1f) return null;
+  final n = p.length;
+  if (n == 1) return OuraRingNotification(p[0], 0, 0, Uint8List(0));
+  if (n < 3 || n > 18) return null;
+  final high = n > 3 ? p[3] : 0;
+  return OuraRingNotification(p[0] | (high << 8), p[1], p[2],
+      n > 4 ? Uint8List.fromList(p.sublist(4)) : Uint8List(0));
+}
+
+/// Low battery: `(level, state, timeToEmpty)`. State 0 legacy, 1 low,
+/// 2 critical, 3 reserved, 4 hibernate; any other value is a reset. The
+/// third byte is signed and halved; its unit is not pinned. Null when this
+/// is not a low-battery notification or [extra] is under 3 bytes.
+(int level, int state, double timeToEmpty)? decodeOuraLowBattery(
+    OuraRingNotification n) {
+  if (n.id != kOuraNotifyLowBattery || n.extra.length < 3) return null;
+  final t = n.extra[2] >= 0x80 ? n.extra[2] - 0x100 : n.extra[2];
+  return (n.extra[0], n.extra[1], t / 2);
+}
+
+/// Charging completed: the one byte the ring sends (named `source`), or 0
+/// when it sends none.
+int? decodeOuraChargingCompleted(OuraRingNotification n) {
+  if (n.id != kOuraNotifyChargingCompleted) return null;
+  return n.extra.isEmpty ? 0 : n.extra[0];
+}
+
+/// Power state changed: `(current, previous)`. What the numbers mean is not
+/// pinned; they may be the state codes of event `0x45`.
+(int current, int previous)? decodeOuraPowerState(OuraRingNotification n) {
+  if (n.id != kOuraNotifyPowerStateChanged) return null;
+  return (n.a, n.b);
+}
+
+/// Gesture: `(gesture, notificationState, feedback)`, from exactly four extra
+/// bytes: u16 LE gesture (0 double tap, 1 triple tap, 2 triple pinch,
+/// 3 double pinch), notification state (0 none, 1 feedback, 2 gesture
+/// detected) and a feedback value (0 none .. 10 unknown).
+(int gesture, int notificationState, int feedback)? decodeOuraGesture(
+    OuraRingNotification n) {
+  if (n.id != kOuraNotifyGesture || n.extra.length != 4) return null;
+  return (n.extra[0] | (n.extra[1] << 8), n.extra[2], n.extra[3]);
+}
+
+/// Special notification: `(statusWord, cvmId)`, from `00`, a BIG-endian u16
+/// and a byte. Null when the first byte is not 0 or fewer than four extra
+/// bytes arrived.
+(int statusWord, int cvmId)? decodeOuraSpecial(OuraRingNotification n) {
+  if (n.id != kOuraNotifySpecial || n.extra.length < 4 || n.extra[0] != 0) {
+    return null;
+  }
+  return ((n.extra[1] << 8) | n.extra[2], n.extra[3]);
+}
+
+/// Device alert complete: the reason, 0 when its duration elapsed, 1 when
+/// the user stopped it. Null when no reason byte arrived.
+int? decodeOuraAlertComplete(OuraRingNotification n) {
+  if (n.id != kOuraNotifyDeviceAlertComplete || n.extra.isEmpty) return null;
+  return n.extra[0];
+}

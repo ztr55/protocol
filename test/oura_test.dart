@@ -643,4 +643,114 @@ void main() {
       expect(ouraAuthNonce(gate), isNull);
     });
   });
+
+  group('capabilities', () {
+    test('the request asks for one page', () {
+      expect(ouraCmdGetCapabilities(0), _hex('2f020100'));
+      expect(ouraCmdGetCapabilities(1), _hex('2f020101'));
+    });
+
+    test('two real Ring 3 pages decode to their (id, version) pairs', () {
+      // Replies captured on a Ring 3 (open_oura,
+      // docs/horizon-ring3-protocol-cheatsheet.md).
+      final p0 = parseOuraCapabilityPage(
+          parseOuraFrame(_hex('2f12020200050102020403030401050107000800'))!)!;
+      expect(p0.totalPages, 2);
+      expect(p0.pairs, [
+        (0, 5), (1, 2), (2, 4), (3, 3), (4, 1), (5, 1), (7, 0), (8, 0),
+      ]);
+      final p1 = parseOuraCapabilityPage(
+          parseOuraFrame(_hex('2f0c020209000a060b000c000d01'))!)!;
+      expect(p1.totalPages, 2);
+      expect(p1.pairs, [(9, 0), (10, 6), (11, 0), (12, 0), (13, 1)]);
+      expect(p0.pairs.any((c) => c.$1 == kOuraCapBundling), isTrue);
+      expect(p1.pairs.any((c) => c.$1 == kOuraCapLongEvents), isFalse);
+    });
+
+    test('odd pairs, other sub-replies and other tags are null', () {
+      expect(parseOuraCapabilityPage(parseOuraFrame(_hex('2f0502020005'
+          '01'))!), isNull);
+      expect(parseOuraCapabilityPage(parseOuraFrame(_hex('2f022f01'))!),
+          isNull);
+      expect(parseOuraCapabilityPage(parseOuraFrame(_hex('2f01'
+          '02'))!), isNull);
+      expect(parseOuraCapabilityPage(parseOuraFrame(_hex('1102020000'))!),
+          isNull);
+    });
+  });
+
+  group('bundling', () {
+    test('on and off, and the ring answers with the new state', () {
+      // Both exchanges captured on a Ring 3 (open_oura cheatsheet).
+      expect(ouraCmdSetBundling(true), _hex('2f020301'));
+      expect(ouraCmdSetBundling(false), _hex('2f020300'));
+      expect(ouraBundlingResult(parseOuraFrame(_hex('2f020401'))!), isTrue);
+      expect(ouraBundlingResult(parseOuraFrame(_hex('2f020400'))!), isFalse);
+      expect(ouraBundlingResult(parseOuraFrame(_hex('2f022e00'))!), isNull);
+    });
+  });
+
+  group('unsolicited notifications (0x1f)', () {
+    OuraRingNotification? n(String hex) =>
+        parseOuraRingNotification(parseOuraFrame(_hex(hex))!);
+
+    test('the two published packets read as power-state changes', () {
+      // ringverse oura/BLE.md lists this one as unknown.
+      expect(decodeOuraPowerState(n('1f0420030200')!), (3, 2));
+      // Seen right after `1c 01 3f` on a Ring 3 (open_oura cheatsheet).
+      expect(decodeOuraPowerState(n('1f0420080000')!), (8, 0));
+    });
+
+    test('an id-only notification has no values', () {
+      final x = n('1f0104')!;
+      expect(x.id, kOuraNotifyUserActive);
+      expect(x.extra, isEmpty);
+    });
+
+    test('the fourth byte is the high byte of the id', () {
+      // id 0x100: special notification, then 00, statusWord BE, cvmId.
+      final x = n('1f0800000001009001' '2a')!;
+      expect(x.id, kOuraNotifySpecial);
+      expect(decodeOuraSpecial(x), (0x9001, 0x2a));
+      expect(decodeOuraSpecial(n('1f0800000001019001' '2a')!), isNull,
+          reason: 'the first extra byte must be 0');
+      expect(decodeOuraSpecial(n('1f07000000010090' '01')!), isNull,
+          reason: 'four extra bytes, not three');
+    });
+
+    test('low battery: level, state, signed half-unit time to empty', () {
+      final x = n('1f0701000000' '0f02f6')!;
+      expect(decodeOuraLowBattery(x), (15, 2, -5.0));
+      expect(decodeOuraLowBattery(n('1f0601000000' '0f02')!), isNull);
+    });
+
+    test('gesture: exactly four extra bytes', () {
+      expect(decodeOuraGesture(n('1f0880000000' '03000201')!), (3, 2, 1));
+      expect(decodeOuraGesture(n('1f0980000000' '0300020100')!), isNull);
+    });
+
+    test('charging completed: its byte, or 0 without one', () {
+      expect(decodeOuraChargingCompleted(n('1f0502000000' '07')!), 7);
+      expect(decodeOuraChargingCompleted(n('1f0102')!), 0);
+    });
+
+    test('device alert complete arrives in the short 0x2f form', () {
+      final x = n('2f024a01')!;
+      expect(x.id, kOuraNotifyDeviceAlertComplete);
+      expect(decodeOuraAlertComplete(x), 1);
+    });
+
+    test('lengths 0, 2 and over 18 are not this frame, nor other tags', () {
+      expect(parseOuraRingNotification(OuraFrame(0x1f, Uint8List(0))), isNull);
+      expect(n('1f022003'), isNull);
+      expect(parseOuraRingNotification(OuraFrame(0x1f, Uint8List(19))), isNull);
+      expect(n('1d0100'), isNull);
+      expect(n('2f022e00'), isNull);
+    });
+
+    test('a decoder refuses another id', () {
+      expect(decodeOuraGesture(n('1f0420030200')!), isNull);
+      expect(decodeOuraPowerState(n('1f0104')!), isNull);
+    });
+  });
 }
