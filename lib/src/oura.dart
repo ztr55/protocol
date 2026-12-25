@@ -422,6 +422,10 @@ const int kOuraEvtGreenIbiQuality = 0x80;
 /// Always-on heart rate: a short burst of readings 1920 ms apart.
 const int kOuraEvtAohr = 0x86;
 
+/// A finished stretch in bed, as the ring detected it. See
+/// [decodeBedtimePeriod].
+const int kOuraEvtBedtimePeriod = 0x76;
+
 /// The seconds between two [kOuraEvtHrv] windows.
 const int kOuraHrvWindowSec = 300;
 
@@ -495,6 +499,24 @@ List<(int bpm, int quality)>? decodeAohr(OuraEvent e) {
   final n = e.body[2];
   if (e.body.length != 3 + 2 * n) return null;
   return [for (var i = 0; i < n; i++) (e.body[3 + 2 * i], e.body[4 + 2 * i])];
+}
+
+/// The start and end of the stretch in bed carried by a
+/// [kOuraEvtBedtimePeriod] event, in deciseconds on the ring's own clock (the
+/// envelope's), or null when [e] is not one, its body is not two u32 LE, or
+/// they are not a stretch that lies before the event: a start not below its
+/// end, or an end after the event was written, means another boot's clock or
+/// another layout.
+///
+/// TIME IN BED, NOT SLEEP: the ring says nothing about when its wearer slept.
+/// It writes one for a short rest as well as for a night, and a night's can come
+/// hours after it ended. Checked on an Oura Ring 5.
+(int startDs, int endDs)? decodeBedtimePeriod(OuraEvent e) {
+  if (e.tag != kOuraEvtBedtimePeriod || e.body.length != 8) return null;
+  final d = e.body.buffer.asByteData(e.body.offsetInBytes);
+  final start = d.getUint32(0, Endian.little);
+  final end = d.getUint32(4, Endian.little);
+  return start < end && end <= e.tsDs ? (start, end) : null;
 }
 
 /// One `debug_data` (`0x61`) sub-record.

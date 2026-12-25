@@ -625,6 +625,30 @@ void main() {
       expect(decodeAohr(ev(kOuraEvtAohr, [1, 0, 3, 55, 1, 56, 1])), isNull);
       expect(decodeAohr(ev(kOuraEvtAohr, [1, 0])), isNull);
     });
+
+    test('a stretch in bed: two ring times, before the event', () {
+      // Made-up times: seven and a half hours in bed, written later.
+      const start = 1000000, end = 1270000, written = 1300000;
+      List<int> u32(int v) =>
+          [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff];
+      OuraEvent bed(int from, int to, {int at = written}) => OuraEvent(
+          kOuraEvtBedtimePeriod, at, Uint8List.fromList([...u32(from), ...u32(to)]));
+      expect(decodeBedtimePeriod(bed(start, end)), (start, end));
+      expect(decodeBedtimePeriod(bed(start, written)), (start, written));
+      expect(decodeBedtimePeriod(bed(end, start)), isNull,
+          reason: 'a start from before a restart is above its end');
+      expect(decodeBedtimePeriod(bed(start, start)), isNull);
+      expect(decodeBedtimePeriod(bed(start, written + 1)), isNull,
+          reason: 'it cannot end after it was written');
+      expect(
+          decodeBedtimePeriod(OuraEvent(kOuraEvtBedtimePeriod, written,
+              Uint8List.fromList([...u32(start), ...u32(end), 0]))),
+          isNull);
+      expect(
+          decodeBedtimePeriod(OuraEvent(kOuraEvtHrv, written,
+              Uint8List.fromList([...u32(start), ...u32(end)]))),
+          isNull);
+    });
   });
 
   group('authentication (non-cryptographic half)', () {
