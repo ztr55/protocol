@@ -762,6 +762,21 @@ List<int> ouraCmdSyncTime(int unixSeconds,
   return <int>[0x12, b.length, ...b];
 }
 
+/// Ask the ring to run its sleep analysis and move its newest events into the
+/// readable history: `28 01 <force>`. The vendor app sends it, unforced, before
+/// it reads the history (open_oura `docs/sync-orchestration.md`, which also has
+/// a Ring 5 answering `29 01 00`). It changes no setting and deletes nothing.
+///
+/// Whether it makes a finished night's [kOuraEvtBedtimePeriod] arrive sooner,
+/// and what it does while the wearer still sleeps, is not known here.
+List<int> ouraCmdCheckSleepAnalysis({bool force = false}) =>
+    <int>[0x28, 0x01, force ? 1 : 0];
+
+/// The ring's answer to [ouraCmdCheckSleepAnalysis]: true when it accepted, null
+/// when [f] is something else.
+bool? ouraCheckSleepAnalysisResult(OuraFrame f) =>
+    f.tag == 0x29 && f.payload.isNotEmpty ? f.payload[0] == 0 : null;
+
 /// Request up to [maxEvents] history events at or after [startDs].
 ///
 /// [startDs] is a cursor on the ring's own decisecond clock, not a record index

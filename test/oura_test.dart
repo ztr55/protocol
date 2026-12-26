@@ -651,6 +651,14 @@ void main() {
     });
   });
 
+  test('the sleep analysis request and its answer', () {
+    expect(ouraCmdCheckSleepAnalysis(), _hex('280100'));
+    expect(ouraCmdCheckSleepAnalysis(force: true), _hex('280101'));
+    expect(ouraCheckSleepAnalysisResult(parseOuraFrame(_hex('290100'))!), isTrue);
+    expect(ouraCheckSleepAnalysisResult(parseOuraFrame(_hex('290102'))!), isFalse);
+    expect(ouraCheckSleepAnalysisResult(parseOuraFrame(_hex('2f022e00'))!), isNull);
+  });
+
   group('authentication (non-cryptographic half)', () {
     test('the challenge is 15 bytes out of a 16-byte reply body', () {
       final f = parseOuraFrame(
