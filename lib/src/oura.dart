@@ -879,6 +879,119 @@ OuraCapabilityPage? parseOuraCapabilityPage(OuraFrame f) {
   ]);
 }
 
+// ── ring info ──────────────────────────────────────────────────────────────
+// Read-only questions about the ring itself. Requests and layouts as in the
+// vendor app 7.32 (`GetFirmwareVersion`, `GetBatteryLevel`, `GetProductInfo`,
+// `GetFeatureStatus`); open_oura `ef5d6c3` and ringverse `1826a35` agree.
+
+/// Ask for the firmware version. Readable before app authentication.
+List<int> ouraCmdGetFirmware() => const <int>[0x08, 0x03, 0x00, 0x00, 0x00];
+
+/// The firmware version in [f], e.g. `2.1.3`, or null when [f] is something
+/// else. `09 <len> <API> <firmware> <bootloader> <Bluetooth stack> <MAC>`,
+/// three bytes per version. The MAC address behind them is not read.
+String? ouraFirmwareVersion(OuraFrame f) =>
+    f.tag == 0x09 && f.payload.length >= 6
+        ? f.payload.sublist(3, 6).join('.')
+        : null;
+
+/// Ask for the battery level now. Needs app authentication.
+List<int> ouraCmdGetBattery() => const <int>[0x0c, 0x00];
+
+/// The battery level in [f], percent: `0d <len> <level> <charging progress>
+/// <charging recommended> ...`. Null when [f] is something else or the level is
+/// no percentage. What the two charging bytes hold was never seen, so they are
+/// left alone.
+int? ouraBatteryLevel(OuraFrame f) =>
+    f.tag == 0x0d && f.payload.isNotEmpty && f.payload[0] <= 100
+        ? f.payload[0]
+        : null;
+
+/// Ask for the hardware id (`COR_05`), as rings after the first one keep it.
+List<int> ouraCmdGetHardwareId() => const <int>[0x18, 0x03, 0x18, 0x00, 0x10];
+
+/// Ask for the product code, which holds the ring size.
+List<int> ouraCmdGetProductCode() => const <int>[0x18, 0x03, 0x28, 0x00, 0x09];
+
+/// The bytes in [f], a product info reply: `19 <len> <result> <bytes>`. Null
+/// when [f] is something else or the ring refused (result not 0). The reply does
+/// not say which question it answers, so ask one at a time.
+Uint8List? ouraProductInfo(OuraFrame f) =>
+    f.tag == 0x19 && f.payload.length > 1 && f.payload[0] == 0
+        ? Uint8List.fromList(f.payload.sublist(1))
+        : null;
+
+/// The hardware id in [info] ([ouraProductInfo]): ASCII, zero-padded. Null when
+/// it is not an id (`XXX_...`).
+String? ouraHardwareId(List<int> info) {
+  final end = info.indexOf(0);
+  final id = String.fromCharCodes(end < 0 ? info : info.sublist(0, end));
+  return RegExp(r'^[A-Z0-9]{2,4}_[A-Za-z0-9_]*$').hasMatch(id) ? id : null;
+}
+
+/// The ring's generation by its [hardwareId], or null for a prototype and any
+/// other this file has no name for.
+int? ouraGeneration(String hardwareId) =>
+    switch (hardwareId.split('_').first) {
+      'BLB' => 3,
+      'KTH' || 'ORE' || 'JAD' => 4,
+      'COR' => 5,
+      _ => null,
+    };
+
+/// The ring size in [info], a product code. Null outside the sizes sold.
+int? ouraRingSize(List<int> info) =>
+    info.length >= 5 && info[4] >= 4 && info[4] <= 15 ? info[4] : null;
+
+/// Features by capability id. Whether one runs is its mode
+/// ([ouraCmdGetFeatureStatus]), not its version in the capability list.
+const int kOuraFeatDaytimeHr = 0x02;
+const int kOuraFeatExerciseHr = 0x03;
+const int kOuraFeatSpo2 = 0x04;
+const int kOuraFeatRestingHr = 0x08;
+const int kOuraFeatRealSteps = 0x0b;
+const int kOuraFeatPpgSampler = 0x0d;
+
+/// Feature modes: off; on its own while worn; when asked; live while connected.
+const int kOuraFeatureOff = 0;
+const int kOuraFeatureAutomatic = 1;
+const int kOuraFeatureRequested = 2;
+const int kOuraFeatureLive = 3;
+
+/// Ask whether [feature] runs: `2f 02 20 <id>`. Changes nothing (setting a mode
+/// is `22`).
+List<int> ouraCmdGetFeatureStatus(int feature) =>
+    <int>[0x2f, 0x02, 0x20, feature & 0xff];
+
+/// A feature's state: `2f <len> 21 <id> <mode> <status> <state> <last byte>`.
+class OuraFeatureStatus {
+  final int feature;
+
+  /// One of the `kOuraFeature…` modes, or a number this file has no name for.
+  final int mode;
+
+  /// 0 off, 1 on, 2 searching, 3 no reliable signal, 4 cold fingers, 5 too much
+  /// movement, 6 identifying the signal.
+  final int status;
+
+  /// 0 idle, 1 scanning, 2 measuring, 3 postprocessing.
+  final int state;
+
+  /// The vendor app reads a request result here, ringverse and open_oura a
+  /// subscription mode.
+  final int last;
+
+  const OuraFeatureStatus(
+      this.feature, this.mode, this.status, this.state, this.last);
+}
+
+/// The feature status in [f], or null when [f] is something else.
+OuraFeatureStatus? parseOuraFeatureStatus(OuraFrame f) {
+  final p = f.payload;
+  if (f.tag != 0x2f || p.length < 6 || p[0] != 0x21) return null;
+  return OuraFeatureStatus(p[1], p[2], p[3], p[4], p[5]);
+}
+
 // ── bundling ───────────────────────────────────────────────────────────────
 
 /// Switch history bundling on or off: `2f 02 03 <0|1>`.

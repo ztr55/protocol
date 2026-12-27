@@ -714,6 +714,56 @@ void main() {
     });
   });
 
+  group('ring info', () {
+    OuraFrame f(String hex) => parseOuraFrame(_hex(hex))!;
+
+    test('requests', () {
+      expect(ouraCmdGetFirmware(), _hex('0803000000'));
+      expect(ouraCmdGetBattery(), _hex('0c00'));
+      expect(ouraCmdGetHardwareId(), _hex('1803180010'));
+      expect(ouraCmdGetProductCode(), _hex('1803280009'));
+      expect(ouraCmdGetFeatureStatus(kOuraFeatSpo2), _hex('2f022004'));
+    });
+
+    test('the firmware of a real Ring 5, behind its API version', () {
+      // open_oura docs/ring-5-observations.md; the MAC address is a dummy.
+      expect(
+          ouraFirmwareVersion(
+              f('0912020100020103010001090329665544332211')),
+          '2.1.3');
+      expect(ouraFirmwareVersion(f('0903020100')), isNull);
+      expect(ouraFirmwareVersion(f('0d06640000ffffff')), isNull);
+    });
+
+    test('battery', () {
+      expect(ouraBatteryLevel(f('0d06640000ffffff')), 100); // ringverse
+      expect(ouraBatteryLevel(f('0d0639000000360f')), 57); // open_oura
+      expect(ouraBatteryLevel(f('0d03ff0000')), isNull);
+      expect(ouraBatteryLevel(f('2f022f01')), isNull, reason: 'not logged in');
+    });
+
+    test('hardware id and size', () {
+      final id = ouraProductInfo(f('191100434f525f3035${'00' * 10}'))!;
+      expect(ouraHardwareId(id), 'COR_05');
+      expect(ouraGeneration('COR_05'), 5);
+      expect(ouraGeneration('ORE_01'), 4);
+      expect(ouraGeneration('BLB_03'), 3);
+      expect(ouraGeneration('AMR_01'), isNull);
+      expect(ouraRingSize(ouraProductInfo(f('190a00010000000a00000004'))!), 10);
+      expect(ouraRingSize([1, 0, 0, 0, 99, 0, 0, 0, 4]), isNull);
+      expect(ouraHardwareId(List.filled(16, 0)), isNull);
+      expect(ouraProductInfo(f('190101')), isNull, reason: 'refused');
+    });
+
+    test('feature status', () {
+      final s = parseOuraFeatureStatus(f('2f06210401010200'))!;
+      expect((s.feature, s.mode, s.status, s.state, s.last),
+          (kOuraFeatSpo2, kOuraFeatureAutomatic, 1, 2, 0));
+      expect(parseOuraFeatureStatus(f('2f0421040000')), isNull);
+      expect(parseOuraFeatureStatus(f('2f022f01')), isNull);
+    });
+  });
+
   group('bundling', () {
     test('on and off, and the ring answers with the new state', () {
       // Both exchanges captured on a Ring 3 (open_oura cheatsheet).
