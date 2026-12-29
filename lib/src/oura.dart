@@ -426,6 +426,9 @@ const int kOuraEvtAohr = 0x86;
 /// [decodeBedtimePeriod].
 const int kOuraEvtBedtimePeriod = 0x76;
 
+/// Steps and activity level (`activity_info`).
+const int kOuraEvtActivityInfo = 0x50;
+
 /// The seconds between two [kOuraEvtHrv] windows.
 const int kOuraHrvWindowSec = 300;
 
@@ -877,6 +880,33 @@ OuraCapabilityPage? parseOuraCapabilityPage(OuraFrame f) {
   return OuraCapabilityPage(p[1], [
     for (var i = 2; i + 1 < p.length; i += 2) (p[i], p[i + 1]),
   ]);
+}
+
+// ── activity ───────────────────────────────────────────────────────────────
+
+/// The steps and activity levels in [e], or null when [e] is no activity record
+/// or not of its shape: `<steps> <level>{1,13}`, one level per minute, the last
+/// ending as the record is written.
+///
+/// STEPS ARE THIS RECORD'S, NOT A RUNNING TOTAL. The vendor app 7.32 reads the
+/// first byte as `step_count`, unscaled (`parse_api_activity_info_event`), and
+/// adds a day's up; open_oura `ef5d6c3` and ringverse `1826a35` call it a state.
+/// It stops at 255, and a record covers two minutes while walking, so running can
+/// hold more steps than it says. Checked on an Oura Ring 5.
+///
+/// `met`: the level as a multiple of rest, as the vendor app scales the byte.
+({int steps, List<double> met})? decodeActivityInfo(OuraEvent e) {
+  if (e.tag != kOuraEvtActivityInfo || e.body.length < 2 || e.body.length > 14) {
+    return null;
+  }
+  return (
+    steps: e.body[0],
+    met: [
+      for (final b in e.body.skip(1))
+        // Tenths up to 12.7, then fifths; whole tenths keep the decimals clean.
+        (b < 0x80 ? b : 128 + (b - 0x80) * 2) / 10,
+    ],
+  );
 }
 
 // ── ring info ──────────────────────────────────────────────────────────────

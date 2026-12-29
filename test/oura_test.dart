@@ -714,6 +714,31 @@ void main() {
     });
   });
 
+  group('activity', () {
+    OuraEvent ev(int tag, String body) =>
+        parseOuraEvent(OuraFrame(tag, Uint8List.fromList(
+            [0, 0, 0, 0, ..._hex(body)])))!;
+
+    test('steps, and a level per minute', () {
+      // Made up: 100 steps over two minutes.
+      final a = decodeActivityInfo(ev(kOuraEvtActivityInfo, '64322d'))!;
+      expect(a.steps, 100);
+      expect(a.met, [5.0, 4.5]);
+    });
+
+    test('levels above 12.7 go in fifths', () {
+      expect(decodeActivityInfo(ev(kOuraEvtActivityInfo, '007f8081ff'))!.met,
+          [12.7, 12.8, 13.0, 38.2]);
+    });
+
+    test('other records and other shapes are null', () {
+      expect(decodeActivityInfo(ev(0x47, '64322d')), isNull);
+      expect(decodeActivityInfo(ev(kOuraEvtActivityInfo, '64')), isNull);
+      expect(decodeActivityInfo(OuraEvent(kOuraEvtActivityInfo, 0, Uint8List(15))),
+          isNull);
+    });
+  });
+
   group('ring info', () {
     OuraFrame f(String hex) => parseOuraFrame(_hex(hex))!;
 
