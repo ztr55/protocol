@@ -739,6 +739,34 @@ void main() {
     });
   });
 
+  group('movement timeline', () {
+    OuraEvent ev(int tag, String hex) =>
+        OuraEvent(tag, 0, Uint8List.fromList(_hex(hex)));
+
+    String? levels(String hex) =>
+        decodeMovementTimeline(ev(kOuraEvtMovementTimeline, hex))?.join();
+
+    // The records here are made up.
+    test('a full record: 52 levels, the last byte whole', () {
+      expect(levels('350040200c55aaff1be401603009'),
+          '0000100002000030111122223333012332100001120003000021');
+    });
+
+    test('records closed early: bits 5-4 plus one in the last byte', () {
+      expect(levels('0380'), '2');
+      expect(levels('181b40e40690'), '012310003210001221');
+      expect(levels('276ce4'), '1230321');
+    });
+
+    test('what is not fully understood is null', () {
+      expect(levels('35'), isNull, reason: 'no levels');
+      expect(levels('350040200c55aaff1be40160300900'), isNull, reason: 'too long');
+      expect(levels('751b'), isNull, reason: 'another type');
+      expect(levels('0381'), isNull, reason: 'a level behind the count');
+      expect(decodeMovementTimeline(ev(0x47, '0380')), isNull);
+    });
+  });
+
   group('ring info', () {
     OuraFrame f(String hex) => parseOuraFrame(_hex(hex))!;
 

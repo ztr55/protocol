@@ -429,6 +429,13 @@ const int kOuraEvtBedtimePeriod = 0x76;
 /// Steps and activity level (`activity_info`).
 const int kOuraEvtActivityInfo = 0x50;
 
+/// How much its wearer moved, a level per [kOuraMovementStepSec]. Read by
+/// [decodeMovementTimeline].
+const int kOuraEvtMovementTimeline = 0x6b;
+
+/// The seconds one level of a [kOuraEvtMovementTimeline] event covers.
+const int kOuraMovementStepSec = 30;
+
 /// The seconds between two [kOuraEvtHrv] windows.
 const int kOuraHrvWindowSec = 300;
 
@@ -907,6 +914,44 @@ OuraCapabilityPage? parseOuraCapabilityPage(OuraFrame f) {
         (b < 0x80 ? b : 128 + (b - 0x80) * 2) / 10,
     ],
   );
+}
+
+// ── movement ───────────────────────────────────────────────────────────────
+
+/// The movement levels in [e], oldest first, one per [kOuraMovementStepSec]: 0
+/// still, 1 restless, 2 tossing and turning, 3 active. Null when [e] is no
+/// movement timeline or not of its shape.
+///
+/// `<header> <four levels>{1,13}`. Header: bits 7-6 a type (0 on every record
+/// seen), bits 5-4 the levels in the last byte MINUS ONE, bits 3-0 a running
+/// number. Levels are 2 bits each, highest first. A full record holds 52, 26
+/// minutes.
+///
+/// THE COUNT IS ONE MORE THAN THE VENDOR APP READS. Its parser (7.32,
+/// `libringeventparser.so`) takes bits 5-4 as the count and so loses the last
+/// level of every record. On an Oura Ring 5 only "plus one" leaves records 30 s
+/// apart, no level behind the count, and moving levels where the ring logged
+/// movement (0x47).
+///
+/// THE STAMP IS WHEN THE RECORD WAS CLOSED, the end of its last level. That is
+/// exact for a full record. A sync, or taking the ring off, closes one early,
+/// up to 30 s after its last whole step, so the levels of such a record can be
+/// that much older than they look. The next record carries on from there. While
+/// the ring is off the finger there is no record.
+List<int>? decodeMovementTimeline(OuraEvent e) {
+  final b = e.body;
+  if (e.tag != kOuraEvtMovementTimeline || b.length < 2 || b.length > 14) {
+    return null;
+  }
+  // Another type may mean another layout.
+  if (b[0] >> 6 != 0) return null;
+  final unused = 3 - ((b[0] >> 4) & 3);
+  // A level behind the count: the count is not what we take it for.
+  if (b.last & ((1 << (2 * unused)) - 1) != 0) return null;
+  return [
+    for (var i = 0; i < (b.length - 1) * 4 - unused; i++)
+      (b[1 + (i >> 2)] >> (6 - 2 * (i & 3))) & 3,
+  ];
 }
 
 // ── ring info ──────────────────────────────────────────────────────────────
