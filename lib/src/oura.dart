@@ -436,6 +436,10 @@ const int kOuraEvtMovementTimeline = 0x6b;
 /// The seconds one level of a [kOuraEvtMovementTimeline] event covers.
 const int kOuraMovementStepSec = 30;
 
+/// How far the hand turned and how much it moved during the night, one event per
+/// [kOuraMovementStepSec]. Read by [decodeSleepMovement].
+const int kOuraEvtSleepMovement = 0x72;
+
 /// The seconds between two [kOuraEvtHrv] windows.
 const int kOuraHrvWindowSec = 300;
 
@@ -952,6 +956,59 @@ List<int>? decodeMovementTimeline(OuraEvent e) {
     for (var i = 0; i < (b.length - 1) * 4 - unused; i++)
       (b[1 + (i >> 2)] >> (6 - 2 * (i & 3))) & 3,
   ];
+}
+
+/// One [kOuraEvtSleepMovement] event: what the ring saw in the 30 s that end at its
+/// stamp.
+///
+/// The angle is the finger's against gravity, and the values are VERY PROBABLY its
+/// change from one 5 s step to the next, as in van Hees 2015, not the angle itself:
+/// lying still they stay close to zero. No source states it.
+class OuraSleepMovement {
+  /// Change of the angle, degrees: average (a trimmed mean), highest, and spread
+  /// (the interquartile range).
+  final double angleMeanDeg, angleMaxDeg, angleSpreadDeg;
+
+  /// Movement, g: the mean amplitude deviation of the acceleration, as average
+  /// (a trimmed mean), highest, and spread (the interquartile range).
+  final double madMeanG, madMaxG, madSpreadG;
+
+  const OuraSleepMovement({
+    required this.angleMeanDeg,
+    required this.angleMaxDeg,
+    required this.angleSpreadDeg,
+    required this.madMeanG,
+    required this.madMaxG,
+    required this.madSpreadG,
+  });
+}
+
+/// The movement in [e], or null when [e] is no [kOuraEvtSleepMovement] event or not
+/// of its shape.
+///
+/// Six u16, little-endian. Bytes 0-5 the angle: the high byte whole degrees, the low
+/// byte 255ths of one. Bytes 6-11 the movement: the upper 4 bits whole g, the lower
+/// 12 bits 4095ths. Which value is which comes from the vendor app's parser (7.32)
+/// and open_health, checked on an Oura Ring 5. An average is never above its highest,
+/// so a record that has one there is not ours to read.
+///
+/// ONLY WHILE THE RING MEASURES SLEEP. There is none by day, for the first minutes in
+/// bed, or in some stretches of much movement: a missing event is not stillness. The
+/// movement timeline ([decodeMovementTimeline]) runs on through those.
+OuraSleepMovement? decodeSleepMovement(OuraEvent e) {
+  final b = e.body;
+  if (e.tag != kOuraEvtSleepMovement || b.length != 12) return null;
+  double angle(int i) => b[i + 1] + b[i] / 255;
+  double mad(int i) => (b[i + 1] >> 4) + ((b[i + 1] & 0x0f) << 8 | b[i]) / 4095;
+  final m = OuraSleepMovement(
+    angleMeanDeg: angle(0),
+    angleMaxDeg: angle(2),
+    angleSpreadDeg: angle(4),
+    madMeanG: mad(6),
+    madMaxG: mad(8),
+    madSpreadG: mad(10),
+  );
+  return m.angleMeanDeg > m.angleMaxDeg || m.madMeanG > m.madMaxG ? null : m;
 }
 
 // ── ring info ──────────────────────────────────────────────────────────────

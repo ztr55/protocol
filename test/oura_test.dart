@@ -767,6 +767,48 @@ void main() {
     });
   });
 
+  group('movement during sleep', () {
+    OuraEvent ev(int tag, String hex) =>
+        OuraEvent(tag, 0, Uint8List.fromList(_hex(hex)));
+
+    List<String>? values(String hex) {
+      final m = decodeSleepMovement(ev(kOuraEvtSleepMovement, hex));
+      return m == null
+          ? null
+          : [
+              for (final v in [
+                m.angleMeanDeg, m.angleMaxDeg, m.angleSpreadDeg, //
+                m.madMeanG, m.madMaxG, m.madSpreadG,
+              ])
+                v.toStringAsFixed(4),
+            ];
+    }
+
+    test('made-up records: lying still, turning, turning over', () {
+      expect(values('1400280019000c0014000500'),
+          ['0.0784', '0.1569', '0.0980', '0.0029', '0.0049', '0.0012']);
+      expect(values('800c4028331e64002c010a00'),
+          ['12.5020', '40.2510', '30.2000', '0.0244', '0.0733', '0.0024']);
+      expect(values('00189978660ac80058029600'),
+          ['24.0000', '120.6000', '10.4000', '0.0488', '0.1465', '0.0366']);
+    });
+
+    test('the upper four bits of a movement value are whole g', () {
+      expect(values('000000000000000100120000')!.sublist(3),
+          ['0.0625', '1.1250', '0.0000']);
+    });
+
+    test('what is not fully understood is null', () {
+      expect(values('1400280019000c00140005'), isNull, reason: 'too short');
+      expect(values('1400280019000c001400050000'), isNull, reason: 'too long');
+      expect(values('2900280019000c0014000500'), isNull,
+          reason: 'an average angle above the highest');
+      expect(values('140028001900150014000500'), isNull,
+          reason: 'an average movement above the highest');
+      expect(decodeSleepMovement(ev(0x47, '1400280019000c0014000500')), isNull);
+    });
+  });
+
   group('ring info', () {
     OuraFrame f(String hex) => parseOuraFrame(_hex(hex))!;
 
